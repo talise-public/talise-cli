@@ -6,7 +6,7 @@
  */
 import type { Api } from "./http.js";
 import type { Session } from "./config.js";
-import { signPreparedTx } from "./signer.js";
+import { checkPreparedSend, checkSender, signPreparedTx } from "./signer.js";
 import type { IntentStep } from "./stream.js";
 
 const ADDRESS_RE = /^0x[a-f0-9]{64}$/i;
@@ -58,6 +58,7 @@ async function signExecute(
   bytesB64: string,
   meta?: Record<string, unknown>,
 ): Promise<string> {
+  checkSender(session, bytesB64);
   const signed = await signPreparedTx(session, bytesB64);
   const res = await api.post<{ digest?: string; error?: string }>("/api/zk/sponsor-execute", {
     bytesB64,
@@ -129,7 +130,14 @@ export async function executeSend(
   });
   if (!prep.bytes) throw new Error(prep.error || "prepare returned no transaction bytes");
 
-  // 2. Sign locally with the ephemeral key (non-custodial).
+  // 2. Check the bytes pay who and what was asked, then sign locally with the
+  //    ephemeral key (non-custodial). The server converts the same way
+  //    (round(amount * 10^decimals)): USDsui has 6 decimals, SUI 9.
+  const decimals = asset === "USDsui" ? 6 : 9;
+  checkPreparedSend(session, prep.bytes, {
+    recipient: address,
+    units: BigInt(Math.round(args.amount * 10 ** decimals)),
+  });
   const signed = await signPreparedTx(session, prep.bytes);
 
   // 3. Submit — server assembles the zkLogin proof and broadcasts.
@@ -350,8 +358,10 @@ export async function executeRequest(
   api: Api,
   args: { amount: number; note?: string },
 ): Promise<RequestResult> {
+  // The route reads `amountUsd` (and `requesterNote` for the requester's own
+  // note); sending `amount` failed every request with "must be greater than zero".
   const r = await api.post<{ id?: string; payUrl?: string; url?: string; error?: string }>("/api/requests", {
-    amount: args.amount,
+    amountUsd: args.amount,
     note: args.note,
   });
   const url = r.payUrl ?? r.url ?? (r.id ? `https://www.talise.io/req/${r.id}` : "");

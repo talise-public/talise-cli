@@ -9,7 +9,8 @@
  *
  * It reuses the signed-in session (~/.talise) and the same API/intent layer the
  * CLI commands use. Money safety: `talise_send` refuses unless `confirm:true` is
- * passed, so the model has to be explicit and a stray call can't move funds.
+ * passed for the same amount and recipient a dry run returned first, so the
+ * plan is always shown before money moves and a stray call can't move funds.
  */
 import { createInterface } from "node:readline";
 import { makeApi } from "./http.js";
@@ -33,7 +34,18 @@ function apiFor(baseUrl: string) {
   return makeApi(baseUrl, requireSession());
 }
 
-const TOOLS: ToolDef[] = [
+/**
+ * talise_send dry runs this server returned, by (address, amount). `confirm`
+ * is a flag the model sets itself, so a send must match a dry run made first,
+ * once: the resolved plan is always shown in its own tool call (one the host
+ * can ask the user about) before money moves. This signs with the user's own
+ * key, with no Agent Pass limit behind it.
+ */
+const DRY_RUN_TTL_MS = 10 * 60 * 1000;
+const dryRuns = new Map<string, number>();
+const planKey = (address: string, amount: number) => `${address.toLowerCase()}|${amount}`;
+
+export const TOOLS: ToolDef[] = [
   {
     name: "talise_whoami",
     description: "The signed-in Talise identity: Sui address, @handle, email.",
@@ -87,7 +99,7 @@ const TOOLS: ToolDef[] = [
   {
     name: "talise_send",
     description:
-      "Send USDsui (US dollars) to a Talise @handle, SuiNS name, or 0x address. IRREVERSIBLE and moves real money. Requires confirm:true; without it, returns the resolved plan for review and sends nothing.",
+      "Send USDsui (US dollars) to a Talise @handle, SuiNS name, or 0x address. IRREVERSIBLE and moves real money. Two calls: first without confirm, which returns the resolved plan and sends nothing; show it to the user. Then, only if the user agrees, call again with the same amount and recipient and confirm:true within 10 minutes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -105,13 +117,23 @@ const TOOLS: ToolDef[] = [
       const session = requireSession();
       const api = makeApi(baseUrl, session);
       const resolved = await resolveRecipient(api, recipient);
+      const key = planKey(resolved.address, amount);
       if (args.confirm !== true) {
+        dryRuns.set(key, Date.now() + DRY_RUN_TTL_MS);
         return {
           dryRun: true,
           wouldSend: { amount, to: resolved.address, recipient: resolved.label },
-          note: "nothing sent. call again with confirm:true to actually send.",
+          note: "nothing sent. show the user this plan; if they agree, call again with the same amount and recipient and confirm:true within 10 minutes.",
         };
       }
+      const until = dryRuns.get(key);
+      if (until === undefined || until < Date.now()) {
+        throw new Error(
+          "nothing sent: call talise_send without confirm first, show the user the plan, then confirm the same amount and recipient",
+        );
+      }
+      // Single use, also when the send fails: a retry starts from a new plan.
+      dryRuns.delete(key);
       const r = await executeSend(api, session, { recipient: resolved.address, amount });
       return { sent: true, digest: r.digest, to: r.to, recipient: r.recipient, amount, suiscan: r.suiscan };
     },
